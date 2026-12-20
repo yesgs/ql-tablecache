@@ -82,3 +82,70 @@ func TestHealthPollErrorsAndDecode(t *testing.T) {
 		t.Fatal(c.Health())
 	}
 }
+
+func TestInterruptedSteps(t *testing.T) {
+	r := testRedis(t)
+	var attempt int
+	c := makeCache(t, r, func(context.Context) (map[int]string, error) {
+		attempt++
+		switch attempt {
+		case 2:
+			panic("source")
+		case 3:
+			return nil, RecoveredPanic("caller caught this")
+		case 4:
+			return nil, errors.New("ordinary panic text")
+		}
+		return map[int]string{1: "old"}, nil
+	})
+	mustStep(t, c)
+	old := c.Health()
+	run := func(want any) {
+		t.Helper()
+		defer func() {
+			if got := recover(); got != want {
+				t.Fatalf("panic=%v want %v", got, want)
+			}
+		}()
+		_ = c.step(t.Context())
+	}
+	nextRound(t, c, r)
+	run("source")
+	if !c.health.refreshStarted.IsZero() {
+		t.Fatal("refresh still running")
+	}
+	for range 2 {
+		nextRound(t, c, r)
+		if c.step(t.Context()) == nil {
+			t.Fatal("expected failure")
+		}
+	}
+	h := c.Health()
+	if h.Refresh.Failure != 3 || h.Refresh.Panics != 2 || h.Refresh.Success != 1 || h.Refresh.ConsecutiveFailures != 3 || h.Refresh.LastSuccess != old.Refresh.LastSuccess || h.Check.Failure != 0 || h.Refresh.TotalDuration <= old.Refresh.TotalDuration {
+		t.Fatal(h)
+	}
+	nextRound(t, c, r)
+	mustStep(t, c)
+	if h := c.Health(); h.Refresh.ConsecutiveFailures != 0 || h.Refresh.Panics != 2 {
+		t.Fatal(h)
+	}
+	// A polling panic must not count against the elected publisher.
+	saved := c.store
+	c.store = redisStore{}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected poll panic")
+			}
+		}()
+		_ = c.step(t.Context())
+	}()
+	c.store = saved
+	if h := c.Health(); h.Check.Panics != 1 || h.Check.Failure != 1 || h.Refresh.Panics != 2 || h.Refresh.Failure != 3 {
+		t.Fatal(h)
+	}
+	mustStep(t, c)
+	if h := c.Health(); h.Check.ConsecutiveFailures != 0 || h.Check.Panics != 1 {
+		t.Fatal(h)
+	}
+}

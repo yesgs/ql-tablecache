@@ -46,6 +46,26 @@ func (c *Cache[K, V]) accept(remote pollResult) error {
 
 func (c *Cache[K, V]) step(ctx context.Context) error {
 	started := time.Now()
+	// Keep the caller's recovery policy and the original panic value. A panic
+	// during lease acquisition belongs to the source, not the completed poll.
+	var sourceStart time.Time
+	var finished bool
+	defer func() {
+		if v := recover(); v != nil {
+			const interrupted = RecoveredPanic("interrupted")
+			switch {
+			case sourceStart.IsZero():
+				c.health.check(started, time.Time{}, false, false, interrupted)
+				c.metrics.PollErrors.Add(1)
+			case finished:
+				c.health.backoffPanic()
+			default:
+				c.health.finishRefresh(sourceStart, interrupted)
+				c.metrics.RefreshFailure.Add(1)
+			}
+			panic(v)
+		}
+	}()
 	c.metrics.PollAttempts.Add(1)
 	local := c.Snapshot().Version()
 	remote, err := c.store.poll(ctx, local, c.opts.MaxBytes)
@@ -64,6 +84,7 @@ func (c *Cache[K, V]) step(ctx context.Context) error {
 		return readErr
 	}
 
+	sourceStart = time.Now()
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return errors.Join(readErr, err)
@@ -86,10 +107,11 @@ func (c *Cache[K, V]) step(ctx context.Context) error {
 	if readErr != nil {
 		known = "" // Repair invalid Redis data on a successful source read.
 	}
-	refreshStart := time.Now()
-	c.health.beginRefresh(refreshStart)
+	sourceStart = time.Now()
+	c.health.beginRefresh(sourceStart)
 	err = c.refresh(leaseCtx, token, known, leaseDeadline.Add(-c.opts.RedisTimeout))
-	c.health.finishRefresh(refreshStart, err)
+	c.health.finishRefresh(sourceStart, err)
+	finished = true
 	if err != nil {
 		c.metrics.RefreshFailure.Add(1)
 		if ctx.Err() == nil {
@@ -100,7 +122,7 @@ func (c *Cache[K, V]) step(ctx context.Context) error {
 	} else {
 		c.metrics.RefreshSuccess.Add(1)
 		c.metrics.LastRefreshTime.Store(time.Now().Unix())
-		c.metrics.LastRefreshDuration.Store(time.Since(refreshStart).Milliseconds())
+		c.metrics.LastRefreshDuration.Store(time.Since(sourceStart).Milliseconds())
 	}
 	return errors.Join(readErr, err)
 }

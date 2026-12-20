@@ -1,16 +1,23 @@
 package tablecache
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
 
+// RecoveredPanic marks an error returned by a loader that already recovered
+// and logged a panic. It follows the same retry policy as any other load error.
+type RecoveredPanic string
+
+func (e RecoveredPanic) Error() string { return string(e) }
+
 // PhaseStats describes completed operations on this process. A successful
 // check includes decoding and applying a changed snapshot.
 type PhaseStats struct {
-	Success, Failure, ConsecutiveFailures uint64
-	LastSuccess, FirstAttempt             time.Time
-	LastDuration, TotalDuration           time.Duration
+	Success, Failure, Panics, ConsecutiveFailures uint64
+	LastSuccess, FirstAttempt                     time.Time
+	LastDuration, TotalDuration                   time.Duration
 }
 
 func (p *PhaseStats) finish(start, now time.Time, err error) {
@@ -21,6 +28,10 @@ func (p *PhaseStats) finish(start, now time.Time, err error) {
 	p.TotalDuration += p.LastDuration
 	if err != nil {
 		p.Failure++
+		var recovered RecoveredPanic
+		if errors.As(err, &recovered) {
+			p.Panics++
+		}
 		p.ConsecutiveFailures++
 		return
 	}
@@ -81,6 +92,14 @@ func (h *healthState) finishRefresh(start time.Time, err error) {
 	h.refreshStarted = time.Time{}
 	h.data.CheckPause += h.data.Refresh.LastDuration
 }
+
+// If backoff panics the refresh failure was already recorded.
+func (h *healthState) backoffPanic() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.data.Refresh.Panics++
+}
+
 func (h *healthState) published(at time.Time, updated bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
