@@ -79,6 +79,7 @@ type Cache[K Key, V any] struct {
 	loader  Loader[K, V]
 	store   redisStore
 	metrics Metrics
+	health  healthState
 }
 
 // New constructs a cache. The Redis client must honor context deadlines.
@@ -172,11 +173,11 @@ func (c *Cache[K, V]) SnapshotInfo() SnapshotInfo {
 		staleness = int64(time.Since(m.LastRefreshTime).Seconds())
 	}
 	return SnapshotInfo{
-		Version:           m.SnapshotVersion,
-		Bytes:             m.SnapshotBytes,
-		Rows:              m.SnapshotRows,
-		Ready:             c.IsReady(),
-		StalenessSeconds:  staleness,
+		Version:          m.SnapshotVersion,
+		Bytes:            m.SnapshotBytes,
+		Rows:             m.SnapshotRows,
+		Ready:            c.IsReady(),
+		StalenessSeconds: staleness,
 	}
 }
 

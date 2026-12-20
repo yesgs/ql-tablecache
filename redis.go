@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -13,7 +14,7 @@ import (
 
 // Both keys share a cluster hash slot. Polling has no writes so a cold cache
 // can read an existing snapshot even when Redis refuses writes.
-// Returns: [version, body, gate_exists, oversized_flag]
+// Returns: [version, body, gate_exists, oversized_flag, last_success_ms]
 var pollScript = redis.NewScript(`
 local version = redis.call('HGET', KEYS[1], 'version') or ''
 local body = ''
@@ -25,7 +26,7 @@ if version ~= '' and version ~= ARGV[1] then
         body = redis.call('HGET', KEYS[1], 'body') or ''
     end
 end
-return {version, body, redis.call('EXISTS', KEYS[2]), oversized}`)
+return {version, body, redis.call('EXISTS', KEYS[2]), oversized, redis.call('HGET', KEYS[1], 'refreshed_at_ms') or ''}`)
 
 // Acquires the refresh lease atomically. Returns 1 if acquired, 0 if already held.
 // KEYS[1]: gate key, ARGV[1]: token, ARGV[2]: lease TTL in milliseconds
@@ -50,6 +51,7 @@ else
     if redis.sha1hex(redis.call('HGET', KEYS[1], 'body')) ~= ARGV[5] then return -1 end
 end
 redis.call('PSETEX', KEYS[2], ARGV[4], 'cooldown')
+redis.call('HSET', KEYS[1], 'refreshed_at_ms', ARGV[7])
 return 1`)
 
 var backoffScript = redis.NewScript(`
@@ -69,6 +71,7 @@ type redisStore struct {
 
 type pollResult struct {
 	version, body string
+	refreshedAt   time.Time
 	canAcquire    bool
 	oversized     bool
 }
@@ -132,7 +135,7 @@ func (s redisStore) poll(ctx context.Context, local string, maxBytes int) (pollR
 		}
 		return pollResult{}, fmt.Errorf("poll: %w", err)
 	}
-	if len(vals) != 4 {
+	if len(vals) != 5 {
 		return pollResult{}, errors.New("invalid Redis poll response length")
 	}
 	version, ok1 := vals[0].(string)
@@ -142,7 +145,14 @@ func (s redisStore) poll(ctx context.Context, local string, maxBytes int) (pollR
 	if !ok1 || !ok2 || !ok3 || !ok4 {
 		return pollResult{}, errors.New("invalid Redis poll response types")
 	}
-	return pollResult{version: version, body: body, canAcquire: gateExists == 0, oversized: oversized == 1}, nil
+	// Observational metadata must never prevent installing a valid snapshot.
+	var refreshedAt time.Time
+	if raw, ok := vals[4].(string); ok {
+		if ms, err := strconv.ParseInt(raw, 10, 64); err == nil && ms > 0 {
+			refreshedAt = time.UnixMilli(ms)
+		}
+	}
+	return pollResult{refreshedAt: refreshedAt, version: version, body: body, canAcquire: gateExists == 0, oversized: oversized == 1}, nil
 }
 
 func (s redisStore) acquire(ctx context.Context, token string, ttl time.Duration) (bool, error) {
@@ -152,7 +162,7 @@ func (s redisStore) acquire(ctx context.Context, token string, ttl time.Duration
 	return won == 1, err
 }
 
-func (s redisStore) publish(ctx context.Context, token, version string, body []byte, interval time.Duration, reuse bool) (int64, error) {
+func (s redisStore) publish(ctx context.Context, token, version string, body []byte, interval time.Duration, reuse bool, refreshedAt time.Time) (int64, error) {
 	payload := body
 	var checksum string
 	if reuse {
@@ -162,7 +172,7 @@ func (s redisStore) publish(ctx context.Context, token, version string, body []b
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	return publishScript.Run(ctx, s.client, s.keys, token, version, payload, interval.Milliseconds(), checksum, len(body)).Int64()
+	return publishScript.Run(ctx, s.client, s.keys, token, version, payload, interval.Milliseconds(), checksum, len(body), refreshedAt.UnixMilli()).Int64()
 }
 
 func (s redisStore) backoff(ctx context.Context, token string, interval time.Duration) error {

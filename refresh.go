@@ -39,15 +39,18 @@ func (c *Cache[K, V]) accept(remote pollResult) error {
 	s, err := c.decode(remote.version, body)
 	if err == nil {
 		c.install(s)
+		c.recordSnapshot(s, len(body))
 	}
 	return err
 }
 
 func (c *Cache[K, V]) step(ctx context.Context) error {
+	started := time.Now()
 	c.metrics.PollAttempts.Add(1)
 	local := c.Snapshot().Version()
 	remote, err := c.store.poll(ctx, local, c.opts.MaxBytes)
 	if err != nil {
+		c.health.check(started, time.Time{}, false, false, err)
 		c.metrics.PollErrors.Add(1)
 		return fmt.Errorf("poll: %w", err)
 	}
@@ -56,6 +59,7 @@ func (c *Cache[K, V]) step(ctx context.Context) error {
 	if remote.version != "" && remote.version != local {
 		readErr = c.accept(remote)
 	}
+	c.health.check(started, remote.refreshedAt, true, readErr == nil && local != c.Snapshot().Version(), readErr)
 	if !remote.canAcquire || ctx.Err() != nil {
 		return readErr
 	}
@@ -83,7 +87,9 @@ func (c *Cache[K, V]) step(ctx context.Context) error {
 		known = "" // Repair invalid Redis data on a successful source read.
 	}
 	refreshStart := time.Now()
+	c.health.beginRefresh(refreshStart)
 	err = c.refresh(leaseCtx, token, known, leaseDeadline.Add(-c.opts.RedisTimeout))
+	c.health.finishRefresh(refreshStart, err)
 	if err != nil {
 		c.metrics.RefreshFailure.Add(1)
 		if ctx.Err() == nil {
@@ -145,9 +151,10 @@ func (c *Cache[K, V]) refresh(ctx context.Context, token, known string, loadDead
 		return err
 	}
 
-	result, err := c.store.publish(ctx, token, version, body, c.opts.RefreshInterval, known == version)
+	publishedAt := time.Now().Truncate(time.Millisecond)
+	result, err := c.store.publish(ctx, token, version, body, c.opts.RefreshInterval, known == version, publishedAt)
 	if err == nil && result == -1 {
-		result, err = c.store.publish(ctx, token, version, body, c.opts.RefreshInterval, false)
+		result, err = c.store.publish(ctx, token, version, body, c.opts.RefreshInterval, false, publishedAt)
 	}
 	if err != nil {
 		return fmt.Errorf("publish: %w", err)
@@ -161,14 +168,19 @@ func (c *Cache[K, V]) refresh(ctx context.Context, token, known string, loadDead
 			c.opts.LoadTimeout,
 		)
 	}
+	c.health.published(publishedAt, next != current)
 	if next != current {
 		c.install(next)
 	}
-	// Update metrics after successful installation
-	c.metrics.snapshotVersion.Store(version)
-	c.metrics.SnapshotBytes.Store(int64(len(body)))
-	c.metrics.SnapshotRows.Store(int64(len(next.rows)))
+	c.recordSnapshot(next, len(body))
 	return nil
+}
+
+func (c *Cache[K, V]) recordSnapshot(next *Snapshot[K, V], size int) {
+	// Update metrics after successful installation
+	c.metrics.snapshotVersion.Store(next.version)
+	c.metrics.SnapshotBytes.Store(int64(size))
+	c.metrics.SnapshotRows.Store(int64(len(next.rows)))
 }
 
 var errSourceKeyRoundTrip = errors.New("source snapshot keys must survive a JSON round-trip")
